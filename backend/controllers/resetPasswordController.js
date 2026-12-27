@@ -2,7 +2,7 @@ const UAParser = require('ua-parser-js');
 const Admin = require('../models/Admin');
 const User = require('../models/User');
 const PasswordResetToken = require('../models/PasswordResetToken');
-const { sendMail } = require('../utils/mailer');
+const { getEmailFrom, getSupportEmail, sendMail } = require('../utils/mailer');
 const { getClientIp } = require('../utils/ip');
 const {
   PASSWORD_RESET_TTL_MINUTES,

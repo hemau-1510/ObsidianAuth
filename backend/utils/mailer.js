@@ -1,5 +1,5 @@
-const nodemailer = require('nodemailer');
-
+const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
+const BREVO_REQUEST_TIMEOUT_MS = 15000;
 const DEFAULT_APP_NAME = 'Obsidian Auth';
 const DEFAULT_PUBLIC_APP_NAME = 'ObsidianAuth';
 const DEFAULT_SUPPORT_EMAIL = 'noreply@obsidianauth.local';
@@ -22,26 +22,72 @@ const DEFAULT_WELCOME_FEATURES = [
   },
 ];
 
-const getMailerConfig = () => ({
-  host: process.env.SMTP_HOST || process.env.EMAIL_HOST || 'smtp.gmail.com',
-  port: Number.parseInt(process.env.SMTP_PORT || process.env.EMAIL_PORT, 10) || 587,
-  secure: false,
-  auth: {
-    user: process.env.SMTP_EMAIL || process.env.EMAIL_USER,
-    pass: process.env.SMTP_PASSWORD || process.env.EMAIL_PASS,
-  },
-});
+const parseEmailAddress = (value) => {
+  if (!value) {
+    return null;
+  }
+
+  if (typeof value === 'object' && value.email) {
+    const email = String(value.email).trim();
+    const name = value.name ? String(value.name).trim() : '';
+    if (!email) {
+      return null;
+    }
+    return name ? { name, email } : { email };
+  }
+
+  const raw = String(value).trim();
+  if (!raw) {
+    return null;
+  }
+
+  const angleMatch = raw.match(/^(.*?)<([^>]+)>$/);
+  if (angleMatch) {
+    const name = angleMatch[1].trim().replace(/^["']|["']$/g, '').trim();
+    const email = angleMatch[2].trim();
+    if (!email) {
+      return null;
+    }
+    return name ? { name, email } : { email };
+  }
+
+  return { email: raw };
+};
+
+const normalizeRecipientList = (value) => {
+  if (!value) {
+    return [];
+  }
+
+  const items = Array.isArray(value) ? value : String(value).split(',');
+  return items.map(parseEmailAddress).filter(Boolean);
+};
 
 const getAppName = () => process.env.APP_NAME || DEFAULT_APP_NAME;
 
 const getPublicAppName = () =>
   process.env.PUBLIC_APP_NAME || getAppName().replace(/\s+/g, '') || DEFAULT_PUBLIC_APP_NAME;
 
-const getSupportEmail = () =>
-  process.env.SMTP_EMAIL || process.env.EMAIL_USER || DEFAULT_SUPPORT_EMAIL;
+const getEmailFrom = () => String(process.env.EMAIL_FROM || '').trim();
 
-const getEmailFrom = () =>
-  process.env.EMAIL_FROM || `${getPublicAppName()} <${getSupportEmail()}>`;
+const getSupportEmail = () => {
+  const configuredSender = parseEmailAddress(getEmailFrom());
+  return (
+    configuredSender?.email ||
+    process.env.PAYMENT_SUPPORT_EMAIL ||
+    DEFAULT_SUPPORT_EMAIL
+  );
+};
+
+const getMailerConfig = () => {
+  const apiKey = String(process.env.BREVO_API_KEY || '').trim();
+  return {
+    provider: 'brevo',
+    apiUrl: BREVO_API_URL,
+    configured: Boolean(apiKey),
+    sender: getEmailFrom(),
+  };
+};
 
 const isLocalAddress = (value) => {
   try {
@@ -75,12 +121,88 @@ const getFrontendBaseUrl = (req) => {
   return requestOrigin || DEFAULT_FRONTEND_URL;
 };
 
-const createTransporter = () => nodemailer.createTransport(getMailerConfig());
+const sendMail = async (options = {}) => {
+  const apiKey = String(process.env.BREVO_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('BREVO_API_KEY is not configured.');
+  }
 
-const sendMail = async (options) => {
-  const transporter = createTransporter();
-  return transporter.sendMail(options);
+  const sender = parseEmailAddress(options.from || getEmailFrom());
+  if (!sender?.email) {
+    throw new Error('EMAIL_FROM is not configured with a valid sender email address.');
+  }
+
+  const toList = normalizeRecipientList(options.to);
+  if (!toList.length) {
+    throw new Error('At least one recipient email address is required.');
+  }
+
+  const ccList = normalizeRecipientList(options.cc);
+  const bccList = normalizeRecipientList(options.bcc);
+  const replyTo = parseEmailAddress(options.replyTo);
+  const subject = String(options.subject || '').trim();
+  const htmlContent = options.html ? String(options.html) : '';
+  const textContent = options.text ? String(options.text) : '';
+
+  if (!htmlContent && !textContent) {
+    throw new Error('Email message must include HTML or text content.');
+  }
+
+  const payload = {
+    sender,
+    to: toList,
+    subject,
+    ...(htmlContent ? { htmlContent } : {}),
+    ...(textContent ? { textContent } : {}),
+    ...(ccList.length ? { cc: ccList } : {}),
+    ...(bccList.length ? { bcc: bccList } : {}),
+    ...(replyTo ? { replyTo } : {}),
+  };
+
+  const response = await fetch(BREVO_API_URL, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'api-key': apiKey,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(BREVO_REQUEST_TIMEOUT_MS),
+  });
+
+  const rawBody = await response.text();
+  let parsedBody = null;
+  if (rawBody) {
+    try {
+      parsedBody = JSON.parse(rawBody);
+    } catch (error) {
+      parsedBody = null;
+    }
+  }
+
+  if (!response.ok) {
+    const errorDetail =
+      parsedBody?.message ||
+      parsedBody?.code ||
+      rawBody ||
+      response.statusText ||
+      'Unknown error';
+    throw new Error(`Brevo email API failed (${response.status}): ${errorDetail}`);
+  }
+
+  return {
+    accepted: toList.map((recipient) => recipient.email),
+    rejected: [],
+    messageId: parsedBody?.messageId || null,
+    response: `Brevo ${response.status}`,
+  };
 };
+
+// Kept so older code that calls createTransporter() still works through Brevo.
+const createTransporter = () => ({
+  sendMail,
+  verify: async () => true,
+});
 
 const escapeHtml = (value) =>
   String(value || '')
